@@ -493,6 +493,7 @@ func main() {
 	}
 	netConfigController = startNetworkController()
 	startSettingsControls(netConfigController)
+	go monitorPowerKey()
 
 	tmpl := template.Must(template.New("index").Parse(indexHTML))
 
