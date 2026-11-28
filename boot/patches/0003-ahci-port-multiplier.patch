@@ -1,0 +1,483 @@
+Subject: [PATCH] ata: ahci: boot from SATA port multiplier drives
+
+Use command-based switching and expose downstream drives as SCSI LUNs.
+The host still exposes directly attached disks on LUN zero.
+
+--- a/drivers/ata/Kconfig
++++ b/drivers/ata/Kconfig
+@@ -44,6 +44,13 @@
+ 	  Enables support for the PCI-based AHCI controller.
+ 
+ if AHCI
++
++config AHCI_PORT_MULTIPLIER
++	bool "Support SATA port multipliers"
++	depends on SCSI_AHCI
++	help
++	  Enumerate SATA port multiplier drives using command-based switching.
++	  This does not require FIS-based switching on the host controller.
+ 
+ config SPL_AHCI_PCI
+ 	bool "Support for PCI-based AHCI controller for SPL"
+--- a/include/ahci.h
++++ b/include/ahci.h
+@@ -96,6 +96,7 @@
+ #define PORT_SCR_STAT_DET_PHYRDY 0x3
+ 
+ /* PORT_CMD bits */
++#define PORT_CMD_PMP		(1 << 17) /* Port multiplier attached */
+ #define PORT_CMD_ATAPI		(1 << 24) /* Device is ATAPI */
+ #define PORT_CMD_LIST_ON	(1 << 15) /* cmd list DMA engine running */
+ #define PORT_CMD_FIS_ON		(1 << 14) /* FIS DMA engine running */
+@@ -139,6 +140,9 @@
+ 	struct ahci_sg		*cmd_tbl_sg;
+ 	void *cmd_tbl;
+ 	void *rx_fis;
++	u16 **pmp_ataid;
++	u16 pmp_online;
++	u8 pmp_ports;
+ };
+ 
+ /**
+--- a/drivers/ata/ahci.c
++++ b/drivers/ata/ahci.c
+@@ -31,7 +31,7 @@
+ #include <dm/device-internal.h>
+ #include <dm/lists.h>
+ 
+-static int ata_io_flush(struct ahci_uc_priv *uc_priv, u8 port);
++static int ata_io_flush(struct ahci_uc_priv *uc_priv, struct scsi_cmd *pccb);
+ 
+ #define writel_with_flush(a,b)	do { writel(a,b); readl(b); } while (0)
+ 
+@@ -516,52 +516,199 @@
+ 	return wait_spinup(port_mmio);
+ }
+ 
+-static int ahci_device_data_io(struct ahci_uc_priv *uc_priv, u8 port, u8 *fis,
+-			       int fis_len, u8 *buf, int buf_len, u8 is_write)
+-{
+-
+-	struct ahci_ioports *pp = &(uc_priv->port[port]);
++static int ahci_exec_fis(struct ahci_uc_priv *uc_priv, u8 port, const u8 *fis,
++			 int fis_len, u8 *buf, int buf_len, u32 flags,
++			 u8 *reply, int timeout)
++{
++	struct ahci_ioports *pp;
++	void __iomem *port_mmio;
++	int sg_count = 0;
++	bool pmp;
++
++	if (port >= uc_priv->n_ports)
++		return -ENODEV;
++	pp = &uc_priv->port[port];
++	port_mmio = pp->port_mmio;
++	if (!pp->cmd_slot || (readl(port_mmio + PORT_SCR_STAT) & 0xf) != 3)
++		return -ENODEV;
++
++	pmp = IS_ENABLED(CONFIG_AHCI_PORT_MULTIPLIER) &&
++	      (readl(port_mmio + PORT_CMD) & PORT_CMD_PMP);
++	if (pmp)
++		writel(readl(port_mmio + PORT_IRQ_STAT), port_mmio + PORT_IRQ_STAT);
++	if (buf_len) {
++		sg_count = ahci_fill_sg(uc_priv, port, buf, buf_len);
++		if (sg_count < 0)
++			return -EIO;
++		ahci_dcache_flush_range((unsigned long)buf, buf_len);
++	}
++	if (reply)
++		memset(pp->rx_fis + RX_FIS_D2H_REG, 0, 20);
++	memcpy(pp->cmd_tbl, fis, fis_len);
++	ahci_fill_cmd_slot(pp, (fis_len >> 2) | ((fis[1] & 0xf) << 12) |
++			  (sg_count << 16) | flags);
++	ahci_dcache_flush_sata_cmd(pp);
++	writel_with_flush(1, port_mmio + PORT_CMD_ISSUE);
++
++	if (waiting_for_cmd_completed(port_mmio + PORT_CMD_ISSUE, timeout, 1)) {
++		if (pmp) {
++			clrbits_le32(port_mmio + PORT_CMD, PORT_CMD_START);
++			if (!waiting_for_cmd_completed(port_mmio + PORT_CMD, 500,
++						       PORT_CMD_LIST_ON)) {
++				if (uc_priv->cap & BIT(24)) {
++					setbits_le32(port_mmio + PORT_CMD, PORT_CMD_CLO);
++					waiting_for_cmd_completed(port_mmio + PORT_CMD,
++								  500, PORT_CMD_CLO);
++				}
++				setbits_le32(port_mmio + PORT_CMD, PORT_CMD_START);
++			}
++		}
++		return -ETIMEDOUT;
++	}
++	if (buf_len)
++		ahci_dcache_invalidate_range((unsigned long)buf, buf_len);
++	if (pmp && (fis[1] & 0x80) &&
++	    (readl(port_mmio + PORT_IRQ_STAT) & (PORT_IRQ_FATAL | PORT_IRQ_BAD_PMP)))
++		return -EIO;
++	if (reply) {
++		ahci_dcache_invalidate_range((unsigned long)pp->rx_fis, AHCI_RX_FIS_SZ);
++		memcpy(reply, pp->rx_fis + RX_FIS_D2H_REG, 20);
++		if (reply[0] != 0x34 || (reply[2] & (ATA_BUSY | ATA_ERR | ATA_DF)))
++			return -EIO;
++	}
++
++	return 0;
++}
++
++#define AHCI_CAP_PMP		BIT(17)
++#define SATA_PMP_SIGNATURE	0x96690101
++#define SATA_PMP_CONTROL	15
++#define SATA_PMP_TIMEOUT	1000
++
++static int ahci_pmp_access(struct ahci_uc_priv *uc_priv, u8 port,
++			   u8 target, u8 reg, u32 *value, bool write)
++{
++	u8 fis[20] = {0x27, 0x80 | SATA_PMP_CONTROL};
++	u8 reply[20];
++	int ret;
++
++	fis[2] = write ? ATA_CMD_PMP_WRITE : ATA_CMD_PMP_READ;
++	fis[3] = reg;
++	fis[7] = target;
++	if (write) {
++		fis[12] = *value;
++		fis[4] = *value >> 8;
++		fis[5] = *value >> 16;
++		fis[6] = *value >> 24;
++	}
++	ret = ahci_exec_fis(uc_priv, port, fis, sizeof(fis), NULL, 0, 0,
++			   write ? NULL : reply, SATA_PMP_TIMEOUT);
++	if (!ret && !write)
++		*value = reply[12] | (u32)reply[4] << 8 |
++			 (u32)reply[5] << 16 | (u32)reply[6] << 24;
++	return ret;
++}
++
++static bool ahci_pmp_reset_link(struct ahci_uc_priv *uc_priv, u8 port, u8 pmp)
++{
++	u32 value = 0x301;
++	u8 fis[20] = {0x27, pmp, 0, 0, 0, 0, 0, ATA_DEVICE_OBS};
++	ulong start;
++
++	if (ahci_pmp_access(uc_priv, port, pmp, 2, &value, true))
++		return false;
++	mdelay(1);
++	value = 0x300;
++	if (ahci_pmp_access(uc_priv, port, pmp, 2, &value, true))
++		return false;
++
++	start = get_timer(0);
++	do {
++		if (ahci_pmp_access(uc_priv, port, pmp, 0, &value, false))
++			return false;
++		if ((value & 0xf) == 3)
++			break;
++		mdelay(10);
++	} while (get_timer(start) < 300);
++	if ((value & 0xf) != 3)
++		return false;
++
++	fis[15] = ATA_DEVCTL_OBS | ATA_SRST;
++	if (ahci_exec_fis(uc_priv, port, fis, sizeof(fis), NULL, 0,
++			  AHCI_CMD_RESET | AHCI_CMD_CLR_BUSY, NULL, SATA_PMP_TIMEOUT))
++		return false;
++	mdelay(1);
++	fis[15] = ATA_DEVCTL_OBS;
++	return !ahci_exec_fis(uc_priv, port, fis, sizeof(fis), NULL, 0,
++			      0, NULL, SATA_PMP_TIMEOUT) &&
++	       !wait_spinup(uc_priv->port[port].port_mmio);
++}
++
++static void ahci_pmp_probe(struct ahci_uc_priv *uc_priv, u8 port)
++{
++	struct ahci_ioports *pp = &uc_priv->port[port];
+ 	void __iomem *port_mmio = pp->port_mmio;
+-	u32 opts;
+-	u32 port_status;
+-	int sg_count;
+-
+-	debug("Enter %s: for port %d\n", __func__, port);
+-
+-	if (port > uc_priv->n_ports) {
+-		printf("Invalid port number %d\n", port);
+-		return -1;
+-	}
+-
+-	port_status = readl(port_mmio + PORT_SCR_STAT);
+-	if ((port_status & 0xf) != 0x03) {
+-		debug("No Link on port %d!\n", port);
+-		return -1;
+-	}
+-
+-	memcpy((unsigned char *)pp->cmd_tbl, fis, fis_len);
+-
+-	sg_count = ahci_fill_sg(uc_priv, port, buf, buf_len);
+-	opts = (fis_len >> 2) | (sg_count << 16) | (is_write << 6);
+-	ahci_fill_cmd_slot(pp, opts);
+-
+-	ahci_dcache_flush_sata_cmd(pp);
+-	ahci_dcache_flush_range((unsigned long)buf, (unsigned long)buf_len);
+-
+-	writel_with_flush(1, port_mmio + PORT_CMD_ISSUE);
+-
+-	if (waiting_for_cmd_completed(port_mmio + PORT_CMD_ISSUE,
+-				WAIT_MS_DATAIO, 0x1)) {
+-		printf("timeout exit!\n");
+-		return -1;
+-	}
+-
+-	ahci_dcache_invalidate_range((unsigned long)buf,
+-				     (unsigned long)buf_len);
+-	debug("%s: %d byte transferred.\n", __func__,
+-	      le32_to_cpu(pp->cmd_slot->status));
+-
+-	return 0;
++	u32 info, id;
++	u8 pmp;
++
++	if (!(uc_priv->cap & AHCI_CAP_PMP) ||
++	    readl(port_mmio + PORT_SIG) != SATA_PMP_SIGNATURE)
++		return;
++
++	/* Commands use one slot, with the PMP address in both FIS and header. */
++	clrbits_le32(port_mmio + PORT_CMD, PORT_CMD_START);
++	if (waiting_for_cmd_completed(port_mmio + PORT_CMD, 500, PORT_CMD_LIST_ON))
++		return;
++	setbits_le32(port_mmio + PORT_CMD, PORT_CMD_PMP);
++	setbits_le32(port_mmio + PORT_CMD, PORT_CMD_START);
++
++	if (ahci_pmp_access(uc_priv, port, SATA_PMP_CONTROL, 0, &id, false) ||
++	    ahci_pmp_access(uc_priv, port, SATA_PMP_CONTROL, 2, &info, false)) {
++		printf("SATA port %u: failed to read port multiplier registers\n", port);
++		return;
++	}
++	pp->pmp_ports = info & 0xf;
++	if (!pp->pmp_ports)
++		return;
++	pp->pmp_ataid = calloc(pp->pmp_ports, sizeof(*pp->pmp_ataid));
++	if (!pp->pmp_ataid)
++		return;
++	printf("SATA port %u: port multiplier %04x:%04x, %u ports\n", port,
++	       id & 0xffff, id >> 16, pp->pmp_ports);
++	for (pmp = 0; pmp < pp->pmp_ports; pmp++) {
++		if (ahci_pmp_reset_link(uc_priv, port, pmp))
++			pp->pmp_online |= BIT(pmp);
++	}
++}
++
++static u16 **ata_disk_id(struct ahci_uc_priv *uc_priv, struct scsi_cmd *pccb)
++{
++	u8 port = pccb->target;
++	struct ahci_ioports *pp;
++
++	if (port >= uc_priv->n_ports || !(uc_priv->link_port_map & BIT(port)))
++		return NULL;
++	pp = &uc_priv->port[port];
++	if (!pp->cmd_slot)
++		return NULL;
++	if (IS_ENABLED(CONFIG_AHCI_PORT_MULTIPLIER) &&
++	    (readl(pp->port_mmio + PORT_CMD) & PORT_CMD_PMP)) {
++		if (pp->pmp_ataid && pccb->lun < pp->pmp_ports &&
++		    (pp->pmp_online & BIT(pccb->lun)))
++			return &pp->pmp_ataid[pccb->lun];
++		return NULL;
++	}
++	return pccb->lun ? NULL : &uc_priv->ataid[port];
++}
++
++static int ata_disk_io(struct ahci_uc_priv *uc_priv, struct scsi_cmd *pccb,
++		       u8 *fis, u8 *buf, int buf_len, bool write, int timeout)
++{
++	if (!ata_disk_id(uc_priv, pccb))
++		return -ENODEV;
++	fis[1] |= pccb->lun;
++	return ahci_exec_fis(uc_priv, pccb->target, fis, 20, buf, buf_len,
++			     write ? AHCI_CMD_WRITE : 0, NULL, timeout);
+ }
+ 
+ static char *ata_id_strcpy(u16 *target, u16 *src, int len)
+@@ -586,9 +733,8 @@
+ 		95 - 4,
+ 	};
+ 	u8 fis[20];
+-	u16 *idbuf;
++	u16 **id, *idbuf;
+ 	ALLOC_CACHE_ALIGN_BUFFER(u16, tmpid, ATA_ID_WORDS);
+-	u8 port;
+ 
+ 	/* Clean ccb data buffer */
+ 	memset(pccb->pdata, 0, pccb->datalen);
+@@ -604,30 +750,22 @@
+ 	fis[1] = 1 << 7;	/* Command FIS. */
+ 	fis[2] = ATA_CMD_ID_ATA; /* Command byte. */
+ 
+-	/* Read id from sata */
+-	port = pccb->target;
+-
+-	/* If this port number is not valid, give up */
+-	if (!(uc_priv->port_map & (1 << port))) {
+-		debug("Port %x not valid in map %x\n", port, uc_priv->port_map);
++	id = ata_disk_id(uc_priv, pccb);
++	if (!id) {
++		pccb->contr_stat = SCSI_SEL_TIME_OUT;
+ 		return -ENODEV;
+ 	}
+-
+-	if (ahci_device_data_io(uc_priv, port, (u8 *)&fis, sizeof(fis),
+-				(u8 *)tmpid, ATA_ID_WORDS * 2, 0)) {
+-		debug("scsi_ahci: SCSI inquiry command failure.\n");
++	if (ata_disk_io(uc_priv, pccb, fis, (u8 *)tmpid, ATA_ID_WORDS * 2,
++			 false, WAIT_MS_DATAIO))
+ 		return -EIO;
+-	}
+-
+-	if (!uc_priv->ataid[port]) {
+-		uc_priv->ataid[port] = malloc(ATA_ID_WORDS * 2);
+-		if (!uc_priv->ataid[port]) {
+-			printf("%s: No memory for ataid[port]\n", __func__);
++
++	if (!*id) {
++		*id = malloc(ATA_ID_WORDS * 2);
++		if (!*id)
+ 			return -ENOMEM;
+-		}
+-	}
+-
+-	idbuf = uc_priv->ataid[port];
++	}
++
++	idbuf = *id;
+ 
+ 	memcpy(idbuf, tmpid, ATA_ID_WORDS * 2);
+ 	ata_swap_buf_le16(idbuf, ATA_ID_WORDS);
+@@ -726,9 +864,8 @@
+ 		fis[13] = (now_blocks >> 8) & 0xff;
+ 
+ 		/* Read/Write from ahci */
+-		if (ahci_device_data_io(uc_priv, pccb->target, (u8 *)&fis,
+-					sizeof(fis), user_buffer, transfer_size,
+-					is_write)) {
++		if (ata_disk_io(uc_priv, pccb, fis, user_buffer, transfer_size,
++				 is_write, WAIT_MS_DATAIO)) {
+ 			debug("scsi_ahci: SCSI %s10 command failure.\n",
+ 			      is_write ? "WRITE" : "READ");
+ 			return -EIO;
+@@ -751,15 +888,16 @@
+ 	u32 cap;
+ 	u64 cap64;
+ 	u32 block_size;
+-
+-	if (!uc_priv->ataid[pccb->target]) {
++	u16 **id = ata_disk_id(uc_priv, pccb);
++
++	if (!id || !*id) {
+ 		printf("scsi_ahci: SCSI READ CAPACITY10 command failure. "
+ 		       "\tNo ATA info!\n"
+ 		       "\tPlease run SCSI command INQUIRY first!\n");
+ 		return -EPERM;
+ 	}
+ 
+-	cap64 = ata_id_n_sectors(uc_priv->ataid[pccb->target]);
++	cap64 = ata_id_n_sectors(*id);
+ 	if (cap64 > 0x100000000ULL)
+ 		cap64 = 0xffffffff;
+ 
+@@ -780,15 +918,16 @@
+ {
+ 	u64 cap;
+ 	u64 block_size;
+-
+-	if (!uc_priv->ataid[pccb->target]) {
++	u16 **id = ata_disk_id(uc_priv, pccb);
++
++	if (!id || !*id) {
+ 		printf("scsi_ahci: SCSI READ CAPACITY16 command failure. "
+ 		       "\tNo ATA info!\n"
+ 		       "\tPlease run SCSI command INQUIRY first!\n");
+ 		return -EPERM;
+ 	}
+ 
+-	cap = ata_id_n_sectors(uc_priv->ataid[pccb->target]);
++	cap = ata_id_n_sectors(*id);
+ 	cap = cpu_to_be64(cap);
+ 	memcpy(pccb->pdata, &cap, sizeof(cap));
+ 
+@@ -804,7 +943,9 @@
+ static int ata_scsiop_test_unit_ready(struct ahci_uc_priv *uc_priv,
+ 				      struct scsi_cmd *pccb)
+ {
+-	return (uc_priv->ataid[pccb->target]) ? 0 : -EPERM;
++	u16 **id = ata_disk_id(uc_priv, pccb);
++
++	return id && *id ? 0 : -EPERM;
+ }
+ 
+ static int ahci_scsi_exec(struct udevice *dev, struct scsi_cmd *pccb)
+@@ -833,7 +974,7 @@
+ 		ret = ata_scsiop_inquiry(uc_priv, pccb);
+ 		break;
+ 	case SCSI_SYNC_CACHE:
+-		ret = ata_io_flush(uc_priv, pccb->target);
++		ret = ata_io_flush(uc_priv, pccb);
+ 		break;
+ 	default:
+ 		printf("Unsupport SCSI command 0x%02x\n", pccb->cmd[0]);
+@@ -861,6 +1002,8 @@
+ 				printf("Can not start port %d\n", i);
+ 				continue;
+ 			}
++			if (IS_ENABLED(CONFIG_AHCI_PORT_MULTIPLIER))
++				ahci_pmp_probe(uc_priv, i);
+ 		}
+ 	}
+ 
+@@ -890,31 +1033,11 @@
+  * is the last write is difficult. Because writing to the disk in u-boot is
+  * very rare, this flush command will be invoked after every block write.
+  */
+-static int ata_io_flush(struct ahci_uc_priv *uc_priv, u8 port)
+-{
+-	u8 fis[20];
+-	struct ahci_ioports *pp = &(uc_priv->port[port]);
+-	void __iomem *port_mmio = pp->port_mmio;
+-	u32 cmd_fis_len = 5;	/* five dwords */
+-
+-	/* Preset the FIS */
+-	memset(fis, 0, 20);
+-	fis[0] = 0x27;		 /* Host to device FIS. */
+-	fis[1] = 1 << 7;	 /* Command FIS. */
+-	fis[2] = ATA_CMD_FLUSH_EXT;
+-
+-	memcpy((unsigned char *)pp->cmd_tbl, fis, 20);
+-	ahci_fill_cmd_slot(pp, cmd_fis_len);
+-	ahci_dcache_flush_sata_cmd(pp);
+-	writel_with_flush(1, port_mmio + PORT_CMD_ISSUE);
+-
+-	if (waiting_for_cmd_completed(port_mmio + PORT_CMD_ISSUE,
+-			WAIT_MS_FLUSH, 0x1)) {
+-		debug("scsi_ahci: flush command timeout on port %d.\n", port);
+-		return -EIO;
+-	}
+-
+-	return 0;
++static int ata_io_flush(struct ahci_uc_priv *uc_priv, struct scsi_cmd *pccb)
++{
++	u8 fis[20] = {0x27, 0x80, ATA_CMD_FLUSH_EXT};
++
++	return ata_disk_io(uc_priv, pccb, fis, NULL, 0, false, WAIT_MS_FLUSH);
+ }
+ 
+ static int ahci_scsi_bus_reset(struct udevice *dev)
+@@ -970,6 +1093,13 @@
+ 	/* If port count is less than max_id, update max_id */
+ 	if (uc_priv->n_ports < uc_plat->max_id)
+ 		uc_plat->max_id = uc_priv->n_ports;
++	if (IS_ENABLED(CONFIG_AHCI_PORT_MULTIPLIER)) {
++		int port;
++
++		for (port = 0; port < uc_priv->n_ports; port++)
++			uc_plat->max_lun = max_t(int, uc_plat->max_lun,
++						 uc_priv->port[port].pmp_ports);
++	}
+ 
+ 	return 0;
+ }

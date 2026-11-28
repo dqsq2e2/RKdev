@@ -475,6 +475,25 @@ static void boot_recovery(void)
 	}
 }
 
+static void boot_sata(void)
+{
+	struct udevice *dev;
+	int ret;
+
+	if (run_command("scsi scan", 0))
+		return;
+	for (ret = blk_first_device(UCLASS_SCSI, &dev); !ret;
+	     ret = blk_next_device(&dev)) {
+		struct blk_desc *d = dev_get_uclass_plat(dev);
+
+		if (!d || !d->lba)
+			continue;
+		env_set("devtype", "scsi");
+		env_set_ulong("devnum", d->devnum);
+		run_command(RKDEV_SCAN_DEVICE, 0);
+	}
+}
+
 static bool boot_system(void)
 {
 	const char *order = layout_env ? env_get("rkdev_targets") : NULL;
@@ -504,7 +523,10 @@ static bool boot_system(void)
 					continue;
 				}
 				printf("RKdev: scanning %s\n", next);
-				run_command(targets[i].script, 0);
+				if (targets[i].script)
+					run_command(targets[i].script, 0);
+				else
+					boot_sata();
 			}
 		}
 	}

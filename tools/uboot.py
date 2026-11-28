@@ -113,7 +113,7 @@ def profile_header(cfg, data):
         "sd": scan(f"setenv devtype mmc; setenv devnum {sd}; if mmc dev {sd} && mmc rescan; then") + "; fi",
         "usb": scan("usb start; setenv devtype usb; for devnum in 0 1; do if usb dev ${devnum}; then") + "; fi; done",
         "nvme": scan("pci enum; nvme scan; setenv devtype nvme; for devnum in 0 1; do if nvme dev ${devnum}; then") + "; fi; done",
-        "sata": scan("scsi scan; setenv devtype scsi; for devnum in 0 1; do if scsi dev ${devnum}; then") + "; fi; done",
+        "sata": None,
     }
     part = data["recovery"]
     if data["profile"] == "emmc":
@@ -156,7 +156,7 @@ def profile_header(cfg, data):
         "RKDEV_KEY_DELAY": key.get("delay_ms", 20),
         "RKDEV_USB_NODE": quoted(key.get("usb_node", "")),
         "RKDEV_USB_WAIT": key.get("wait_ms", 2500),
-        "RKDEV_TARGETS": ", ".join("{%s,%s}" % (quoted(name), quoted(targets[name]))
+        "RKDEV_TARGETS": ", ".join("{%s,%s}" % (quoted(name), quoted(targets[name]) if targets[name] else "NULL")
                                     for name in data["boot_order"]),
     }
     menus = {
