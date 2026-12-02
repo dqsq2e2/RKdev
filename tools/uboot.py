@@ -224,11 +224,12 @@ int board_late_init(void)""", 1).replace(marker, """#if IS_ENABLED(CONFIG_TARGET
     with (video / "Makefile").open("a") as f:
         f.write("\nifndef CONFIG_XPL_BUILD\n"
                 "obj-$(CONFIG_VIDEO_ROCKCHIP_RK3588_HDMI) += rkdev_rk3588.o rk3588-dsi.o\n"
+                "obj-$(CONFIG_VIDEO_ROCKCHIP_RK3588_DP) += rk3588-dp.o rk3588-typec.o\n"
                 "endif\n")
     with (video / "rockchip/Kconfig").open("a") as f:
         f.write("""
 config VIDEO_ROCKCHIP_RK3588_HDMI
-	bool "RK3588 HDMI boot framebuffer"
+	bool "RK3588 boot framebuffer"
 	depends on VIDEO && ROCKCHIP_RK3588 && DM_GPIO
 	select DISPLAY
 	depends on !VIDEO_COPY
@@ -238,4 +239,13 @@ config VIDEO_ROCKCHIP_RK3588_HDMI
 	  The VOP node lists HDMI transmitters in u-boot,hdmi and an optional
 	  fixed-mode DSI2 host in u-boot,dsi.
 	  A transmitter can use enable-gpios or frl-enable-gpios to set up TMDS.
+
+config VIDEO_ROCKCHIP_RK3588_DP
+	bool "RK3588 USB-C DisplayPort boot output"
+	depends on VIDEO_ROCKCHIP_RK3588_HDMI && TYPEC_TCPM && PHY_ROCKCHIP_USBDP
+	default y
+	help
+	  Enable the boot logo and menu over DisplayPort Alt Mode. The VOP
+	  references the transmitter in u-boot,dp, and the transmitter
+	  references its Type-C port controller in u-boot,typec.
 """)

@@ -1,0 +1,257 @@
+--- a/drivers/phy/rockchip/phy-rockchip-usbdp.c
++++ b/drivers/phy/rockchip/phy-rockchip-usbdp.c
+@@ -5,6 +5,7 @@
+  * Copyright (C) 2021 Rockchip Electronics Co., Ltd
+  */
+ 
++#include <asm/gpio.h>
+ #include <clk.h>
+ #include <dm.h>
+ #include <dm/device_compat.h>
+@@ -108,6 +109,9 @@
+ 	u32 dp_lane_sel[4];
+ 	u32 dp_aux_dout_sel;
+ 	u32 dp_aux_din_sel;
++	struct gpio_desc dp_sbu[2];
++	unsigned int dp_lanes, dp_rate;
++	bool usb_active;
+ 	int id;
+ 
+ 	/* PHY const config */
+@@ -531,6 +535,10 @@
+ 	if (args->args_count == 0)
+ 		return -EINVAL;
+ 
++	if (args->args[0] == PHY_TYPE_DP) {
++		phy->id = PHY_TYPE_DP;
++		return 0;
++	}
+ 	if (args->args[0] != PHY_TYPE_USB3)
+ 		return -EINVAL;
+ 
+@@ -550,10 +558,11 @@
+ 		return 0;
+ 	}
+ 
+-	ret = udphy_setup(udphy);
++	ret = udphy->dp_lanes ? 0 : udphy_setup(udphy);
+ 	if (ret)
+ 		return ret;
+ 
++	udphy->usb_active = true;
+ 	udphy_u3_port_disable(udphy, false);
+ 	return 0;
+ }
+@@ -566,7 +575,197 @@
+ 	if (!(udphy->mode & UDPHY_MODE_USB) || udphy->hs)
+ 		return 0;
+ 
+-	return udphy_disable(udphy);
++	udphy->usb_active = false;
++	return udphy->dp_lanes ? 0 : udphy_disable(udphy);
++}
++
++/* DP Type-C drive levels from Rockchip's Linux USBDP driver. */
++static const u8 dp_drive_low[4][4][4] = {
++	/* voltage swing 0, pre-emphasis 0->3 */
++	{
++		{ 0x20, 0x10, 0x42, 0xe5 },
++		{ 0x26, 0x14, 0x42, 0xe5 },
++		{ 0x29, 0x18, 0x42, 0xe5 },
++		{ 0x2b, 0x1c, 0x43, 0xe7 },
++	},
++
++	/* voltage swing 1, pre-emphasis 0->2 */
++	{
++		{ 0x23, 0x10, 0x42, 0xe7 },
++		{ 0x2a, 0x17, 0x43, 0xe7 },
++		{ 0x2b, 0x1a, 0x43, 0xe7 },
++	},
++
++	/* voltage swing 2, pre-emphasis 0->1 */
++	{
++		{ 0x27, 0x10, 0x43, 0x67 },
++		{ 0x2b, 0x17, 0x43, 0xe7 },
++	},
++
++	/* voltage swing 3, pre-emphasis 0 */
++	{
++		{ 0x29, 0x10, 0x43, 0xe7 },
++	},
++};
++
++static const u8 dp_drive_hbr2[4][4][4] = {
++	/* voltage swing 0, pre-emphasis 0->3 */
++	{
++		{ 0x21, 0x10, 0x42, 0xe5 },
++		{ 0x26, 0x14, 0x42, 0xe5 },
++		{ 0x26, 0x16, 0x43, 0xe5 },
++		{ 0x2a, 0x19, 0x43, 0xe7 },
++	},
++
++	/* voltage swing 1, pre-emphasis 0->2 */
++	{
++		{ 0x24, 0x10, 0x42, 0xe7 },
++		{ 0x2a, 0x17, 0x43, 0xe7 },
++		{ 0x2b, 0x1a, 0x43, 0xe7 },
++	},
++
++	/* voltage swing 2, pre-emphasis 0->1 */
++	{
++		{ 0x28, 0x10, 0x42, 0xe7 },
++		{ 0x2b, 0x17, 0x43, 0xe7 },
++	},
++
++	/* voltage swing 3, pre-emphasis 0 */
++	{
++		{ 0x28, 0x10, 0x43, 0xe7 },
++	},
++};
++
++static void udphy_sbu_release(struct rockchip_udphy *udphy)
++{
++	for (unsigned int i = 0; i < ARRAY_SIZE(udphy->dp_sbu); i++) {
++		if (dm_gpio_is_valid(&udphy->dp_sbu[i])) {
++			dm_gpio_set_value(&udphy->dp_sbu[i], 0);
++			dm_gpio_free(udphy->dev, &udphy->dp_sbu[i]);
++			udphy->dp_sbu[i] = (struct gpio_desc){ };
++		}
++	}
++}
++
++int rockchip_usbdp_display_enable(struct phy *phy, bool reverse, unsigned int lanes)
++{
++	static const char * const pins[] = { "sbu1-dc-gpios", "sbu2-dc-gpios" };
++	struct rockchip_udphy *udphy = dev_get_priv(phy->dev);
++	u32 reg, mask, val;
++	int ret;
++
++	if (phy->id != PHY_TYPE_DP || (lanes != 2 && lanes != 4) ||
++	    !udphy->vogrf || !udphy->usbgrf || !udphy->udphygrf ||
++	    !device_is_compatible(phy->dev, "rockchip,rk3588-usbdp-phy"))
++		return -EINVAL;
++	if (udphy->usb_active || udphy->dp_lanes)
++		return -EBUSY;
++
++	for (unsigned int i = 0; i < ARRAY_SIZE(udphy->dp_sbu); i++) {
++		ret = gpio_request_by_name(phy->dev, pins[i], 0, &udphy->dp_sbu[i],
++					   GPIOD_IS_OUT);
++		if (ret == -ENOENT)
++			continue;
++		if (ret)
++			goto err_sbu;
++		ret = dm_gpio_set_value(&udphy->dp_sbu[i], i != reverse);
++		if (ret)
++			goto err_sbu;
++	}
++
++	udphy->flip = reverse;
++	upphy_set_typec_default_mapping(udphy);
++	if (lanes == 4) {
++		for (unsigned int i = 0; i < 4; i++)
++			udphy->lane_mux_sel[i] = PHY_LANE_MUX_DP;
++		udphy->mode = UDPHY_MODE_DP;
++	}
++	udphy_disable(udphy);
++	ret = udphy_setup(udphy);
++	if (ret) {
++		udphy->mode = UDPHY_MODE_USB;
++		memset(udphy->lane_mux_sel, 0, sizeof(udphy->lane_mux_sel));
++		udphy->flip = false;
++		goto err_sbu;
++	}
++
++	udphy->dp_lanes = lanes;
++	udphy_u3_port_disable(udphy, lanes == 4 || udphy->hs);
++
++	reg = udphy->id ? RK3588_GRF_VO0_CON2 : RK3588_GRF_VO0_CON0;
++	mask = DP_LANE_SEL_ALL | DP_AUX_DIN_SEL | DP_AUX_DOUT_SEL |
++	       DP_SINK_HPD_SEL | DP_SINK_HPD_CFG;
++	val = DP_SINK_HPD_SEL | DP_SINK_HPD_CFG;
++	for (unsigned int i = 0; i < lanes; i++)
++		val |= i << (udphy->dp_lane_sel[i] * 2);
++	if (reverse)
++		val |= DP_AUX_DIN_SEL | DP_AUX_DOUT_SEL;
++	regmap_write(udphy->vogrf, reg, mask << 16 | val);
++	udelay(10000);
++
++	return 0;
++
++err_sbu:
++	udphy_sbu_release(udphy);
++	return ret;
++}
++
++void rockchip_usbdp_display_disable(struct phy *phy)
++{
++	struct rockchip_udphy *udphy = dev_get_priv(phy->dev);
++	u32 reg = udphy->id ? RK3588_GRF_VO0_CON2 : RK3588_GRF_VO0_CON0;
++
++	if (!udphy->dp_lanes)
++		return;
++	regmap_write(udphy->vogrf, reg, (DP_SINK_HPD_CFG | DP_SINK_HPD_SEL) << 16);
++	regmap_update_bits(udphy->pma_regmap, CMN_LANE_MUX_AND_EN_OFFSET,
++			   CMN_DP_LANE_EN_ALL, 0);
++	regmap_update_bits(udphy->pma_regmap, CMN_DP_RSTN_OFFSET, CMN_DP_CMN_RSTN, 0);
++	udphy->dp_lanes = 0;
++	udphy_sbu_release(udphy);
++	if (udphy->usb_active)
++		return;
++
++	udphy_disable(udphy);
++	udphy->mode = UDPHY_MODE_USB;
++	udphy->flip = false;
++	memset(udphy->lane_mux_sel, 0, sizeof(udphy->lane_mux_sel));
++}
++
++int rockchip_usbdp_display_rate(struct phy *phy, unsigned int rate, unsigned int lanes)
++{
++	struct rockchip_udphy *udphy = dev_get_priv(phy->dev);
++	u32 mask = 0, val;
++	int ret;
++
++	if (rate > 2 || !lanes || lanes > udphy->dp_lanes)
++		return -EINVAL;
++	for (unsigned int i = 0; i < lanes; i++)
++		mask |= BIT(udphy->dp_lane_sel[i]);
++
++	regmap_update_bits(udphy->pma_regmap, CMN_DP_RSTN_OFFSET, CMN_DP_CMN_RSTN, 0);
++	regmap_update_bits(udphy->pma_regmap, CMN_DP_LINK_OFFSET, CMN_DP_TX_LINK_BW,
++			   FIELD_PREP(CMN_DP_TX_LINK_BW, rate));
++	regmap_update_bits(udphy->pma_regmap, CMN_SSC_EN_OFFSET, CMN_ROPLL_SSC_EN, 0);
++	regmap_update_bits(udphy->pma_regmap, CMN_LANE_MUX_AND_EN_OFFSET, CMN_DP_LANE_EN_ALL, mask);
++	regmap_update_bits(udphy->pma_regmap, CMN_DP_RSTN_OFFSET, CMN_DP_CMN_RSTN, CMN_DP_CMN_RSTN);
++	ret = regmap_read_poll_timeout(udphy->pma_regmap, CMN_ANA_ROPLL_DONE_OFFSET,
++				       val, (val & 3) == 3, 5, 2000);
++	if (!ret)
++		udphy->dp_rate = rate;
++	return ret;
++}
++
++void rockchip_usbdp_display_drive(struct phy *phy, unsigned int lane, u8 voltage, u8 pre)
++{
++	struct rockchip_udphy *udphy = dev_get_priv(phy->dev);
++	unsigned int pm_lane = udphy->dp_lane_sel[lane];
++	const u8 *drive = (udphy->dp_rate == 2 ? dp_drive_hbr2 : dp_drive_low)[voltage][pre];
++
++	regmap_update_bits(udphy->pma_regmap, TRSV_ANA_TX_CLK_OFFSET_N(pm_lane),
++			   LN_ANA_TX_SER_TXCLK_INV, udphy->dp_rate == 2 ? 0 : LN_ANA_TX_SER_TXCLK_INV);
++	for (unsigned int i = 0; i < 4; i++)
++		regmap_write(udphy->pma_regmap, 0x810 + pm_lane * 0x800 + i * 4, drive[i]);
+ }
+ 
+ static const struct phy_ops rockchip_u3phy_ops = {
+--- a/include/linux/usb/phy-rockchip-usbdp.h
++++ b/include/linux/usb/phy-rockchip-usbdp.h
+@@ -67,4 +67,11 @@
+ #define TRSV_LN2_MON_RX_CDR_DONE_OFFSET		0x1b84	/* trsv_reg06E1 */
+ #define TRSV_LN2_MON_RX_CDR_LOCK_DONE		BIT(0)
+ 
++struct phy;
++
++int rockchip_usbdp_display_enable(struct phy *phy, bool reverse, unsigned int lanes);
++void rockchip_usbdp_display_disable(struct phy *phy);
++int rockchip_usbdp_display_rate(struct phy *phy, unsigned int rate, unsigned int lanes);
++void rockchip_usbdp_display_drive(struct phy *phy, unsigned int lane, u8 voltage, u8 pre);
++
+ #endif

@@ -153,6 +153,7 @@ struct rk3588_boot_video {
 	void __iomem *vop, *pmu, *grf, *vop_grf, *vo_grf;
 	void __iomem *qp, *phy, *phy_grf;
 	struct rk3588_dsi dsi;
+	struct rk3588_dp dp;
 	void *fb;
 	unsigned int port, active_vps;
 	u32 preferred_vic;
@@ -199,7 +200,8 @@ static int rk3588_domain_on(void __iomem *pmu, u32 pwr, u32 mem,
 }
 
 static int rk3588_display_clocks(struct udevice *dev,
-				 struct rk3588_boot_video *p, ulong *gpll_rate)
+				 struct rk3588_boot_video *p, ulong *gpll_rate,
+				 bool vo1)
 {
 	void __iomem *cru = (void __iomem *)CRU_BASE;
 	struct clk bus, gpll;
@@ -220,13 +222,13 @@ static int rk3588_display_clocks(struct udevice *dev,
 	*gpll_rate = rate;
 
 	gate_enable(52, GENMASK(3, 0) | BIT(8) | BIT(9) | BIT(13));
+	ret = rk3588_domain_on(p->pmu, BIT(1), BIT(25), BIT(16), 0,
+			       BIT(13) | BIT(14), BIT(13) | BIT(14));
+	if (ret || !vo1)
+		return ret;
 	gate_enable(59, GENMASK(6, 0) | BIT(9) | BIT(12));
 	gate_enable(60, BIT(5) | BIT(6));
 	gate_enable(74, BIT(0) | BIT(2));
-	ret = rk3588_domain_on(p->pmu, BIT(1), BIT(25), BIT(16), 0,
-			       BIT(13) | BIT(14), BIT(13) | BIT(14));
-	if (ret)
-		return ret;
 	return rk3588_domain_on(p->pmu, BIT(3), BIT(27), BIT(18), 4,
 			       BIT(0), BIT(16));
 }
@@ -302,8 +304,9 @@ static void qp_init(struct rk3588_boot_video *p, ulong ref)
 	writel(scl << 16 | scl, p->qp + QP_DDC_FS_SCL);
 }
 
-static int qp_read_edid(struct rk3588_boot_video *p, u8 data[128], unsigned int base)
+static int qp_read_edid(void *context, u8 data[128], unsigned int base)
 {
+	struct rk3588_boot_video *p = context;
 	u32 mask = QP_DDC_NACK | QP_DDC_DONE;
 	u32 status;
 	unsigned int sum = 0;
@@ -359,19 +362,20 @@ static unsigned int edid_modes(const u8 *edid, unsigned int start, unsigned int 
 	return mask;
 }
 
-static const struct rk3588_video_mode *qp_select_mode(struct rk3588_boot_video *p, bool *hdmi)
+static const struct rk3588_video_mode *select_mode(void *context, unsigned int preferred_vic,
+			  int (*read_edid)(void *, u8 *, unsigned int), bool *hdmi)
 {
 	static const u8 header[] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
 	unsigned int mask = 0;
 	u8 data[128];
 
-	if (qp_read_edid(p, data, 0) || memcmp(data, header, sizeof(header)))
-		return &modes[1]; /* DDC unavailable: use 720p for a connected sink. */
+	if (read_edid(context, data, 0) || memcmp(data, header, sizeof(header)))
+		return &modes[1]; /* Use 720p when the sink EDID is unavailable. */
 	mask = edid_modes(data, 54, 126);
 	if (data[35] & BIT(5))
 		mask |= BIT(2); /* Standard 640x480 at 60 Hz. */
 
-	if (data[126] && !qp_read_edid(p, data, 128) && data[0] == 0x02 &&
+	if (data[126] && !read_edid(context, data, 128) && data[0] == 0x02 &&
 	    data[2] >= 4 && data[2] <= 127) {
 		mask |= edid_modes(data, data[2], 127);
 		for (unsigned int i = 4; i < data[2]; ) {
@@ -379,7 +383,7 @@ static const struct rk3588_video_mode *qp_select_mode(struct rk3588_boot_video *
 
 			if (i + len + 1 > data[2])
 				break;
-			if (tag == 3 && len >= 3 && data[i + 1] == 0x03 &&
+			if (hdmi && tag == 3 && len >= 3 && data[i + 1] == 0x03 &&
 			    data[i + 2] == 0x0c && data[i + 3] == 0)
 				*hdmi = true;
 			if (tag == 2) {
@@ -392,7 +396,7 @@ static const struct rk3588_video_mode *qp_select_mode(struct rk3588_boot_video *
 		}
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(modes); i++)
-		if ((mask & BIT(i)) && modes[i].vic == p->preferred_vic)
+		if ((mask & BIT(i)) && modes[i].vic == preferred_vic)
 			return &modes[i];
 	for (unsigned int i = 0; i < ARRAY_SIZE(modes); i++)
 		if (mask & BIT(i))
@@ -552,6 +556,103 @@ static void vop_dsi_route(struct rk3588_boot_video *p)
 	setbits_le32(p->vop + VOP_IF_EN, BIT(6 + p->dsi.id));
 }
 
+#if IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_RK3588_DP)
+static int boot_dp_clocks(struct rk3588_boot_video *p, unsigned int id, ulong gpll)
+{
+	void __iomem *cru = (void __iomem *)CRU_BASE;
+	unsigned int div = DIV_ROUND_UP(gpll, 16000000);
+
+	if (!div || div > 256)
+		return -EINVAL;
+	/* AUX is sourced from GPLL. VP2 pixel-rate changes must keep that PLL steady. */
+	hiword(cru + RK3588_CLKSEL_CON(117), 0xff << (id * 8), (div - 1) << (id * 8));
+	gate_enable(55, GENMASK(5, 0) | BIT(10));
+	gate_enable(56, BIT(2 + id) | BIT(4 + id) | BIT(8 + id));
+	gate_enable(72, BIT(2 + id * 2));
+	gate_enable(2, BIT(id ? 15 : 8));
+	hiword(cru + RK3588_PMU_CLKSEL_CON(14), GENMASK(8, 0), 0); /* 24 MHz PHY refclk */
+	hiword(cru + RK3588_PMU_CLKGATE_CON(4), BIT(3), 0);
+	return rk3588_domain_on(p->pmu, BIT(2), BIT(26), BIT(17), 0, BIT(15), BIT(15));
+}
+
+static int vop_dp_clock(struct udevice *dev, const struct rk3588_video_mode *mode, ulong gpll)
+{
+	void __iomem *sel = (void __iomem *)CRU_BASE + RK3588_CLKSEL_CON(112);
+	unsigned int div = gpll / mode->pixel_hz;
+
+	if (div && div <= 32 && gpll == div * mode->pixel_hz)
+		return vop_dsi_clock(mode, gpll);
+	else {
+		struct clk pixel, v0pll;
+		ulong actual;
+		int ret = clk_get_by_name(dev, "dclk_vp2", &pixel);
+
+		if (ret)
+			return ret;
+		hiword(sel, DCLK2_VOP_SEL_MASK | DCLK2_VOP_SRC_SEL_MASK,
+		       DCLK_VOP_SRC_SEL_V0PLL << DCLK2_VOP_SRC_SEL_SHIFT);
+		v0pll = (struct clk){ .dev = pixel.dev, .id = PLL_V0PLL };
+		div = DIV_ROUND_UP(600000000U, mode->pixel_hz);
+		actual = clk_set_rate(&v0pll, mode->pixel_hz * div);
+		if (IS_ERR_VALUE(actual))
+			return (int)actual;
+		hiword(sel, DCLK2_VOP_SRC_DIV_MASK, div - 1);
+		actual = clk_get_rate(&pixel);
+		if (actual < mode->pixel_hz - 50000 || actual > mode->pixel_hz + 50000)
+			return -ERANGE;
+		gate_enable(52, BIT(5) | BIT(12));
+		gate_enable(53, BIT(1));
+		reset_pulse(RST_VOP_DCLK2);
+		return 0;
+	}
+}
+
+static int dp_read_edid(void *context, u8 *edid, unsigned int offset)
+{
+	return rk3588_dp_read_edid(context, edid, offset);
+}
+
+static void vop_dp_route(struct rk3588_boot_video *p, const struct rk3588_video_mode *mode)
+{
+	unsigned int mux = 12 + p->dp.id * 2, pol = 8 + p->dp.id * 4;
+
+	writel(2 | (2 << 2), p->vop + VOP_VP_BASE(2) + VP_CLK_CTRL);
+	clrsetbits_le32(p->vop + VOP_IF_EN, 3 << mux, 2 << mux | BIT(p->dp.id));
+	clrsetbits_le32(p->vop + VOP_IF_POL, 7 << pol,
+		       mode->negative_sync ? 0 : 3 << pol);
+}
+
+static const struct rk3588_video_mode *dp_output_prepare(struct udevice *dev,
+						struct rk3588_boot_video *p, ulong gpll)
+{
+	const struct rk3588_video_mode *mode;
+	int ret = rk3588_dp_find(dev_ofnode(dev), &p->dp);
+
+	if (!ret) {
+		ret = boot_dp_clocks(p, p->dp.id, gpll);
+		if (ret)
+			printf("RKdev: DP%u clock and power setup failed (%d)\n", p->dp.id, ret);
+	}
+	if (!ret)
+		ret = rk3588_dp_prepare(&p->dp);
+	if (!ret) {
+		mode = select_mode(&p->dp, 0, dp_read_edid, NULL);
+		ret = vop_dp_clock(dev, mode, gpll);
+		if (!ret) {
+			ret = rk3588_dp_train(&p->dp, mode);
+			if (ret)
+				printf("RKdev: DP%u link training failed (%d)\n", p->dp.id, ret);
+		}
+		if (!ret)
+			return mode;
+	}
+	if (ret != -ENOTCONN && ret != -ENODEV)
+		printf("RKdev: USB-C DP did not start (%d)\n", ret);
+	rk3588_dp_disable(&p->dp);
+	return NULL;
+}
+#endif
+
 static int vop_init(struct rk3588_boot_video *p, bool hdmi, bool dsi)
 {
 	reset_pulse(RST_VOP_HCLK);
@@ -578,7 +679,7 @@ static int vop_init(struct rk3588_boot_video *p, bool hdmi, bool dsi)
 
 static int vop_enable(struct rk3588_boot_video *p, unsigned int vp, unsigned int es,
 		      const struct rk3588_video_mode *m, const struct rk3588_video_mode *fb_mode,
-		      ulong framebuffer)
+		      ulong framebuffer, bool dsi)
 {
 	void __iomem *port = p->vop + VOP_VP_BASE(vp);
 	void __iomem *window = p->vop + VOP_ESMART_BASE(es);
@@ -620,8 +721,8 @@ static int vop_enable(struct rk3588_boot_video *p, unsigned int vp, unsigned int
 	vop_commit(p, vp);
 	writel(BIT(16) | VOP_VP_FRAME_START, p->vop + VOP_VP_INT_CLR(vp));
 	p->active_vps |= BIT(vp);
-	/* AAAA packing for HDMI, P888 with pre-dither for DSI. */
-	writel(vp == 0 ? 15 : VOP_VP_PRE_DITHER, port + VP_DSP_CTRL);
+	/* AAAA packing for HDMI/DP, P888 with pre-dither for DSI. */
+	writel(dsi ? VOP_VP_PRE_DITHER : 15, port + VP_DSP_CTRL);
 	vop_commit(p, vp);
 	return readl_poll_timeout(p->vop + VOP_VP_INT_RAW(vp), val,
 				  val & VOP_VP_FRAME_START, 50000);
@@ -686,6 +787,14 @@ static int rk3588_video_remove(struct udevice *dev)
 	struct video_uc_plat *uc = dev_get_uclass_plat(dev);
 	bool scanout = p->active_vps;
 
+#if IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_RK3588_DP)
+	if (p->dp.powered) {
+		vop_stop(p, 2, 3);
+		clrbits_le32(p->vop + VOP_IF_EN, BIT(p->dp.id));
+		rk3588_dp_disable(&p->dp);
+		reset_pulse(RST_VOP_DCLK2);
+	}
+#endif
 	dsi_disable(p);
 	hdmi_disable(p);
 	if (scanout) {
@@ -704,13 +813,14 @@ static int rk3588_video_probe(struct udevice *dev)
 	struct rk3588_boot_video *p = dev_get_priv(dev);
 	struct video_uc_plat *uc = dev_get_uclass_plat(dev);
 	struct video_priv *video = dev_get_uclass_priv(dev);
-	const struct rk3588_video_mode *mode;
+	const struct rk3588_video_mode *mode, *hdmi_mode = NULL, *dp_mode = NULL;
 	ofnode node = dev_ofnode(dev);
-	bool hdmi, dsi, hdmi_packets = false;
+	bool hdmi, dsi, dp, hdmi_packets = false;
 	ulong gpll, base, size;
 	int ret;
 
-	if (!dev_read_prop(dev, "u-boot,hdmi", NULL) &&
+	dp = IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_RK3588_DP) && dev_read_prop(dev, "u-boot,dp", NULL);
+	if (!dp && !dev_read_prop(dev, "u-boot,hdmi", NULL) &&
 	    !dev_read_prop(dev, "u-boot,dsi", NULL))
 		return -ENODEV;
 	p->vop = dev_read_addr_ptr(dev);
@@ -718,7 +828,7 @@ static int rk3588_video_probe(struct udevice *dev)
 	p->grf = phandle_regs(node, "rockchip,grf");
 	p->vop_grf = phandle_regs(node, "rockchip,vop-grf");
 	p->vo_grf = phandle_regs(node, "rockchip,vo1-grf");
-	if (!p->vop || !p->pmu || !p->grf || !p->vop_grf || !p->vo_grf)
+	if (!p->vop || !p->pmu || !p->grf || !p->vop_grf)
 		return -EINVAL;
 
 	hdmi = !qp_find_sink(dev, p);
@@ -726,23 +836,39 @@ static int rk3588_video_probe(struct udevice *dev)
 	dsi = !ret;
 	if (ret && ret != -ENODEV)
 		printf("RKdev: invalid DSI boot output (%d)\n", ret);
-	if (!hdmi && !dsi)
+	if (!hdmi && !dsi && !dp)
 		return -ENODEV;
-	ret = rk3588_display_clocks(dev, p, &gpll);
+	if ((hdmi || dsi) && !p->vo_grf)
+		return -EINVAL;
+	ret = rk3588_display_clocks(dev, p, &gpll, hdmi || dsi);
 	if (ret) {
 		printf("RKdev: boot display clocks unavailable (%d)\n", ret);
 		return ret;
 	}
 	if (hdmi) {
 		qp_init(p, gpll / 4);
-		mode = qp_select_mode(p, &hdmi_packets);
-	} else {
-		mode = &p->dsi.mode;
+		hdmi_mode = select_mode(p, p->preferred_vic, qp_read_edid, &hdmi_packets);
 	}
+#if IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_RK3588_DP)
+	/* DSI and DP both use VP2. Prefer the attached DP sink. */
+	if (dp)
+		dp_mode = dp_output_prepare(dev, p, gpll);
+#endif
+	if (dp_mode)
+		dsi = false;
+	mode = dsi ? &p->dsi.mode : dp_mode;
+	if (hdmi_mode && (!mode || (hdmi_mode->width <= mode->width &&
+				    hdmi_mode->height <= mode->height)))
+		mode = hdmi_mode;
+	if (!mode)
+		return -ENODEV;
+
 	size = (ulong)mode->width * mode->height * 4;
 	p->fb = memalign(4096, size);
-	if (!p->fb)
-		return -ENOMEM;
+	if (!p->fb) {
+		ret = -ENOMEM;
+		goto err_fb;
+	}
 	base = map_to_sysmem(p->fb);
 	if (base > U32_MAX - (size - 1)) {
 		ret = -ERANGE;
@@ -751,32 +877,49 @@ static int rk3588_video_probe(struct udevice *dev)
 	memset(p->fb, 0, size);
 	flush_dcache_range((ulong)p->fb, ALIGN((ulong)p->fb + size, ARCH_DMA_MINALIGN));
 
-	ret = vop_init(p, hdmi, dsi);
+	ret = vop_init(p, hdmi, dsi || dp_mode);
 	if (ret)
 		goto err_fb;
 
 	if (hdmi) {
-		ret = rk3588_hdptx_enable(p, mode);
+		ret = rk3588_hdptx_enable(p, hdmi_mode);
 		if (!ret) {
-			vop_hdmi_route(p, mode);
-			ret = vop_enable(p, 0, 0, mode, mode, base);
+			vop_hdmi_route(p, hdmi_mode);
+			ret = vop_enable(p, 0, 0, hdmi_mode, mode, base, false);
 		}
 		if (!ret)
-			ret = qp_enable_video(p, mode, hdmi_packets);
+			ret = qp_enable_video(p, hdmi_mode, hdmi_packets);
 		if (ret) {
 			printf("RKdev: HDMI%u output did not start (%d)\n", p->port, ret);
 			hdmi_disable(p);
 		} else {
-			printf("RKdev: HDMI%u %ux%u @ 60 Hz\n", p->port, mode->width, mode->height);
+			printf("RKdev: HDMI%u %ux%u @ 60 Hz\n", p->port,
+			       hdmi_mode->width, hdmi_mode->height);
 		}
 	}
+#if IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_RK3588_DP)
+	if (dp_mode) {
+		vop_dp_route(p, dp_mode);
+		ret = vop_enable(p, 2, 3, dp_mode, mode, base, false);
+		if (ret) {
+			printf("RKdev: DP%u video port did not start (%d)\n", p->dp.id, ret);
+			vop_stop(p, 2, 3);
+			clrbits_le32(p->vop + VOP_IF_EN, BIT(p->dp.id));
+			rk3588_dp_disable(&p->dp);
+		} else {
+			rk3588_dp_stream(&p->dp, dp_mode);
+			printf("RKdev: DP%u %ux%u @ 60 Hz, %u lanes at %u Mbps\n", p->dp.id,
+			       dp_mode->width, dp_mode->height, p->dp.lanes, p->dp.rate);
+		}
+	}
+#endif
 	if (dsi) {
 		ret = vop_dsi_clock(&p->dsi.mode, gpll);
 		if (!ret)
 			ret = rk3588_dsi_enable(&p->dsi, gpll);
 		if (!ret) {
 			vop_dsi_route(p);
-			ret = vop_enable(p, 2, 3, &p->dsi.mode, mode, base);
+			ret = vop_enable(p, 2, 3, &p->dsi.mode, mode, base, true);
 		}
 		if (ret) {
 			printf("RKdev: DSI%u output did not start (%d)\n", p->dsi.id, ret);

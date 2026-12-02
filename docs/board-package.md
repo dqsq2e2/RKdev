@@ -39,6 +39,8 @@ U-Boot 的启动 Logo、F2 恢复和 F10 引导菜单由 RKdev 提供。板包�
 
 板载固定时序的 DSI2 桥接输出可用 VOP 节点的 `u-boot,dsi` 引用 DSI 控制器。当前支持 VP2 上 1080p60 RGB888 四线输出。桥接节点通过 `panel-timing` 描述时序，`data-lanes` 填写 `<1 2 3 4>`。桥需要收到 DCS Display On 命令时，在桥接节点添加 `u-boot,dcs-display-on`。
 
+USB-C DisplayPort 启动输出由 VOP 节点的 `u-boot,dp` 指定发射端。发射端通过 `phys` 引用 USBDP PHY，通过 `u-boot,typec` 引用 USB PD 控制器。板包按照接线声明 Type-C 连接器的 DP Alt Mode、VBUS 供电和 SBU GPIO。RKdev 使用这些信息协商显示输出，并在 DP 上绘制启动 Logo 和引导菜单。
+
 布局以字节表示。容量、偏移、长度必须满足扇区或擦除块对齐，载荷不可重叠。eMMC v1 预留首尾 GPT，并使用 512 B 逻辑扇区。将较小恢复镜像写到较大 eMMC 后，须将备用 GPT 移到实际磁盘末尾；验收时以真实设备的两份 GPT 为准。G98 的 SPI 与 eMMC 引脚互斥属于实际板的电气配置。
 
 构建器从布局生成 SHA-256 `layout_id`，绑定 `/chosen/rkdev,*`、镜像清单、恢复 ext4 UUID 和默认 `rkdev_layout`。同一个 ID 的兼容更新可替换恢复和引导；偏移或分区规则改变应另做迁移包。环境的 `rkdev_targets` 记录用户启动顺序，可额外用 `recovery` 提前尝试本地恢复；未指定时本地恢复仍是回退项。`rkdev_installing` 由恢复程序在 eMMC 系统安装期间管理。恢复会核对运行中的 DT 身份、目标设备的几何和恢复区标识，才启用该布局的写入功能。

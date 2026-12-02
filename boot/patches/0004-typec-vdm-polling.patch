@@ -1,0 +1,245 @@
+--- a/drivers/usb/tcpm/tcpm-internal.h
++++ b/drivers/usb/tcpm/tcpm-internal.h
+@@ -71,6 +71,10 @@
+ };
+ 
+ struct tcpm_port {
++	void (*vdm_receive)(void *context, const struct pd_message *msg);
++	void *vdm_context;
++	bool poll_altmode;
++
+ 	enum typec_port_type typec_type;
+ 	int typec_prefer_role;
+ 
+--- a/drivers/usb/tcpm/tcpm.c
++++ b/drivers/usb/tcpm/tcpm.c
+@@ -688,6 +688,10 @@
+ 
+ 		tcpm_set_state(dev, SRC_NEGOTIATE_CAPABILITIES, 0);
+ 		break;
++	case PD_DATA_VENDOR_DEF:
++		if (port->vdm_receive)
++			port->vdm_receive(port->vdm_context, msg);
++		break;
+ 	case PD_DATA_SINK_CAP:
+ 		/* We don't do anything with this at the moment... */
+ 		for (i = 0; i < cnt; i++)
+@@ -1323,9 +1327,9 @@
+ out_disable_pd:
+ 	drvops->set_pd_rx(dev, false);
+ out_disable_mux:
+-	dev_err(dev, "TCPM: CC connected in %s as DFP\n",
+-		polarity ? "CC2" : "CC1");
+-	return 0;
++	dev_err(dev, "TCPM: source attachment failed on %s (%d)\n",
++		polarity ? "CC2" : "CC1", ret);
++	return ret;
+ }
+ 
+ static inline void tcpm_typec_disconnect(struct tcpm_port *port)
+@@ -1469,11 +1473,17 @@
+ 
+ 	case SRC_ATTACHED:
+ 		ret = tcpm_src_attach(dev);
+-		/*
+-		 * Currently, vbus control is not implemented,
+-		 * and the SRC detection process cannot be fully implemented.
+-		 */
+-		tcpm_set_state(dev, SRC_READY, 0);
++		if (!port->poll_altmode) {
++			/* Keep the existing limited source path for other ports. */
++			tcpm_set_state(dev, SRC_READY, 0);
++		} else if (ret) {
++			tcpm_set_state(dev, ERROR_RECOVERY, 0);
++		} else if (port->vbus_present) {
++			tcpm_set_state(dev, SRC_STARTUP, 0);
++		} else {
++			/* The VBUS-on event advances the source to SRC_STARTUP. */
++			tcpm_set_state_cond(dev, ERROR_RECOVERY, PD_T_SRC_TURN_ON);
++		}
+ 		break;
+ 	case SRC_STARTUP:
+ 		port->caps_count = 0;
+@@ -2085,13 +2095,17 @@
+ 		       0);
+ }
+ 
+-static void tcpm_init(struct udevice *dev)
++static int tcpm_init(struct udevice *dev)
+ {
+ 	const struct dm_tcpm_ops *drvops = dev_get_driver_ops(dev);
+ 	struct tcpm_port *port = dev_get_uclass_plat(dev);
+ 	enum typec_cc_status cc1, cc2;
+ 
+-	drvops->init(dev);
++	int ret;
++
++	ret = drvops->init(dev);
++	if (ret)
++		return ret;
+ 
+ 	tcpm_reset_port(dev);
+ 
+@@ -2124,6 +2138,7 @@
+ 
+ 	if (drvops->get_cc(dev, &cc1, &cc2) == 0)
+ 		_tcpm_cc_change(dev, cc1, cc2);
++	return 0;
+ }
+ 
+ static int tcpm_fw_get_caps(struct udevice *dev)
+@@ -2139,6 +2154,7 @@
+ 	if (ret)
+ 		return ret;
+ 
++	port->poll_altmode = ofnode_valid(ofnode_find_subnode(node, "altmodes"));
+ 	cap_str = ofnode_read_string(node, "power-role");
+ 	if (!cap_str)
+ 		return -EINVAL;
+@@ -2220,11 +2236,57 @@
+ 	port->try_role = port->typec_prefer_role;
+ 	port->port_type = port->typec_type;
+ 
+-	tcpm_init(dev);
++	err = tcpm_init(dev);
++	if (err)
++		return err;
+ 
+ 	dev_info(dev, "TCPM: init finished\n");
+ 
+ 	return 0;
++}
++
++bool tcpm_pd_ready(struct udevice *dev)
++{
++	struct tcpm_port *port = dev_get_uclass_plat(dev);
++
++	return port->attached && port->explicit_contract &&
++	       (port->state == SRC_READY || port->state == SNK_READY);
++}
++
++void tcpm_pd_poll(struct udevice *dev)
++{
++	const struct dm_tcpm_ops *drvops = dev_get_driver_ops(dev);
++
++	drvops->poll_event(dev);
++	tcpm_check_and_run_delayed_work(dev);
++}
++
++void tcpm_pd_vdm_listen(struct udevice *dev,
++			void (*receive)(void *, const struct pd_message *), void *context)
++{
++	struct tcpm_port *port = dev_get_uclass_plat(dev);
++
++	port->vdm_receive = receive;
++	port->vdm_context = context;
++}
++
++int tcpm_pd_vdm_send(struct udevice *dev, const u32 *vdo, unsigned int count)
++{
++	struct tcpm_port *port = dev_get_uclass_plat(dev);
++	struct pd_message msg = { };
++
++	if (!count || count > ARRAY_SIZE(msg.payload))
++		return -EINVAL;
++	if (!tcpm_pd_ready(dev))
++		return -ENOTCONN;
++
++	msg.header = PD_HEADER_LE(PD_DATA_VENDOR_DEF, port->pwr_role,
++				  port->data_role, port->negotiated_rev,
++				  port->message_id, count);
++	for (unsigned int i = 0; i < count; i++)
++		msg.payload[i] = cpu_to_le32(vdo[i]);
++
++	return tcpm_pd_transmit(dev, TCPC_TX_SOP, &msg);
+ }
+ 
+ static void tcpm_poll_event(struct udevice *dev)
+@@ -2273,6 +2335,7 @@
+ 
+ int tcpm_post_probe(struct udevice *dev)
+ {
++	struct tcpm_port *port = dev_get_uclass_plat(dev);
+ 	int ret = tcpm_port_init(dev);
+ 
+ 	if (ret < 0) {
+@@ -2280,7 +2343,9 @@
+ 		return ret;
+ 	}
+ 
+-	tcpm_poll_event(dev);
++	/* The display client polls until it completes Alt Mode negotiation. */
++	if (!port->poll_altmode)
++		tcpm_poll_event(dev);
+ 
+ 	return 0;
+ }
+--- a/drivers/usb/tcpm/fusb302.c
++++ b/drivers/usb/tcpm/fusb302.c
+@@ -12,6 +12,7 @@
+ #include <linux/err.h>
+ #include <dm/device_compat.h>
+ #include <usb/tcpm.h>
++#include <power/regulator.h>
+ #include "fusb302_reg.h"
+ 
+ #define FUSB302_MAX_MSG_LEN 0x1F
+@@ -42,6 +43,8 @@
+ };
+ 
+ struct fusb302_chip {
++	struct udevice *vbus;
++	bool vbus_enabled;
+ 	enum toggling_mode toggling_mode;
+ 	enum src_current_status src_current_status;
+ 	bool intr_togdone;
+@@ -219,6 +222,16 @@
+ 	struct fusb302_chip *chip = dev_get_priv(dev);
+ 	int ret;
+ 	u8 data;
++
++	if (IS_ENABLED(CONFIG_DM_REGULATOR) && dev_read_prop(dev, "vbus-supply", NULL)) {
++		ret = device_get_supply_regulator(dev, "vbus-supply", &chip->vbus);
++		if (ret)
++			return ret;
++		ret = regulator_get_enable(chip->vbus);
++		if (ret < 0)
++			return ret;
++		chip->vbus_enabled = ret;
++	}
+ 
+ 	ret = fusb302_sw_reset(dev);
+ 	if (ret)
+@@ -506,7 +519,16 @@
+ 
+ static int fusb302_set_vbus(struct udevice *dev, bool on, bool charge)
+ {
+-	return 0;
++	struct fusb302_chip *chip = dev_get_priv(dev);
++	int ret;
++
++	if (!chip->vbus || chip->vbus_enabled == on)
++		return 0;
++
++	ret = regulator_set_enable_if_allowed(chip->vbus, on);
++	if (!ret)
++		chip->vbus_enabled = on;
++	return ret;
+ }
+ 
+ static int fusb302_pd_tx_flush(struct udevice *dev)
+--- a/include/usb/tcpm.h
++++ b/include/usb/tcpm.h
+@@ -74,6 +74,12 @@
+ /* API for drivers */
+ void tcpm_vbus_change(struct udevice *dev);
+ void tcpm_cc_change(struct udevice *dev);
++bool tcpm_pd_ready(struct udevice *dev);
++void tcpm_pd_poll(struct udevice *dev);
++void tcpm_pd_vdm_listen(struct udevice *dev,
++			void (*receive)(void *, const struct pd_message *), void *context);
++int tcpm_pd_vdm_send(struct udevice *dev, const u32 *vdo, unsigned int count);
++
+ void tcpm_pd_receive(struct udevice *dev, const struct pd_message *msg);
+ void tcpm_pd_transmit_complete(struct udevice *dev,
+ 			       enum tcpm_transmit_status status);

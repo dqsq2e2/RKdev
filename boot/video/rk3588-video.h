@@ -5,6 +5,7 @@
 #include <asm/arch-rockchip/cru_rk3588.h>
 #include <asm/io.h>
 #include <dm/ofnode.h>
+#include <generic-phy.h>
 #include <linux/delay.h>
 
 struct rk3588_video_mode {
@@ -22,6 +23,24 @@ struct rk3588_dsi {
 	void __iomem *host, *phy, *grf;
 	unsigned int id, channel;
 	bool display_on;
+	bool powered;
+};
+
+struct rkdev_dp_altmode {
+	struct udevice *tcpm;
+	u32 response[7];
+	u32 status, expected;
+	unsigned int count;
+	u8 mode, version, lanes;
+	bool reverse;
+};
+
+struct rk3588_dp {
+	void __iomem *regs;
+	struct rkdev_dp_altmode altmode;
+	struct phy phy;
+	unsigned int id, lanes, rate;
+	u8 dpcd[16];
 	bool powered;
 };
 
@@ -68,5 +87,14 @@ static inline void reset_pulse(unsigned int id)
 int rk3588_dsi_find(ofnode vop, struct rk3588_dsi *dsi);
 int rk3588_dsi_enable(struct rk3588_dsi *dsi, ulong gpll);
 void rk3588_dsi_disable(struct rk3588_dsi *dsi);
+
+int rkdev_dp_altmode_enter(ofnode node, struct rkdev_dp_altmode *alt);
+void rkdev_dp_altmode_exit(struct rkdev_dp_altmode *alt);
+int rk3588_dp_find(ofnode vop, struct rk3588_dp *dp);
+int rk3588_dp_prepare(struct rk3588_dp *dp);
+int rk3588_dp_read_edid(struct rk3588_dp *dp, u8 edid[128], unsigned int offset);
+int rk3588_dp_train(struct rk3588_dp *dp, const struct rk3588_video_mode *mode);
+void rk3588_dp_stream(struct rk3588_dp *dp, const struct rk3588_video_mode *mode);
+void rk3588_dp_disable(struct rk3588_dp *dp);
 
 #endif
