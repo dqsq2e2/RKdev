@@ -222,7 +222,9 @@ int board_late_init(void)""", 1).replace(marker, """#if IS_ENABLED(CONFIG_TARGET
         name = "rkdev_rk3588.c" if file.name == "rk3588.c" else file.name
         (video / name).write_bytes(file.read_bytes())
     with (video / "Makefile").open("a") as f:
-        f.write("\nifndef CONFIG_XPL_BUILD\nobj-$(CONFIG_VIDEO_ROCKCHIP_RK3588_HDMI) += rkdev_rk3588.o\nendif\n")
+        f.write("\nifndef CONFIG_XPL_BUILD\n"
+                "obj-$(CONFIG_VIDEO_ROCKCHIP_RK3588_HDMI) += rkdev_rk3588.o rk3588-dsi.o\n"
+                "endif\n")
     with (video / "rockchip/Kconfig").open("a") as f:
         f.write("""
 config VIDEO_ROCKCHIP_RK3588_HDMI
@@ -232,7 +234,8 @@ config VIDEO_ROCKCHIP_RK3588_HDMI
 	depends on !VIDEO_COPY
 	select VIDEO_BPP32
 	help
-	  Enable the RK3588 VOP2 HDMI output for the boot logo and menu.
-	  The U-Boot DT lists usable transmitters under u-boot,hdmi on the VOP.
+	  Enable VOP2 output for the boot logo and menu.
+	  The VOP node lists HDMI transmitters in u-boot,hdmi and an optional
+	  fixed-mode DSI2 host in u-boot,dsi.
 	  A transmitter can use enable-gpios or frl-enable-gpios to set up TMDS.
 """)
