@@ -75,3 +75,19 @@ func TestMountedBootConfig(t *testing.T) {
 		t.Fatalf("%s", got)
 	}
 }
+
+func TestPartitionDeviceNaming(t *testing.T) {
+	cases := map[string]string{
+		"/dev/mmcblk0": "/dev/mmcblk0p2",
+		"/dev/nvme0n1": "/dev/nvme0n1p2",
+		"/dev/loop0":   "/dev/loop0p2",
+		"/dev/sda":     "/dev/sda2",
+		"/dev/sdb":     "/dev/sdb2",
+		"/dev/vda":     "/dev/vda2",
+	}
+	for disk, want := range cases {
+		if got := partitionDevice(disk, 2); got != want {
+			t.Errorf("partitionDevice(%q, 2) = %q, want %q", disk, got, want)
+		}
+	}
+}

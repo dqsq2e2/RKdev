@@ -489,6 +489,8 @@ func main() {
 			if err := os.WriteFile("/run/rkdev-fw_env.config", []byte(currentLayout.envConfig()), 0600); err != nil {
 				log.Print(err)
 			}
+		} else {
+			log.Printf("RKdev medium check: %v", err)
 		}
 	}
 	netConfigController = startNetworkController()
@@ -1194,10 +1196,34 @@ func doFlashLocked(task *FlashTask) {
 	if finishInstall != nil {
 		for _, step := range []func() error{
 			func() error { return currentLayout.applySystemAreaPartitions(task) },
-			func() error { return adaptSystemBoot(task) },
+			func() error {
+				waitForPartitionDevices(task.TargetDev, task.SystemPartitions)
+				return adaptSystemBoot(task)
+			},
 			finishInstall,
 		} {
 			if err := step(); err != nil {
+				updateTask(task.ID, func(t *FlashTask) { t.Status, t.Error = "error", err.Error() })
+				return
+			}
+		}
+	} else if task.Mode == "single" && len(task.Items) == 1 && task.TargetDev != "" {
+		if source, err := readGPT(task.Items[0].Path); err == nil && len(source) > 0 {
+			if out, err := exec.Command("sgdisk", "-e", task.TargetDev).CombinedOutput(); err != nil {
+				updateTask(task.ID, func(t *FlashTask) {
+					t.Status, t.Error = "error", fmt.Sprintf("修正备份 GPT 失败: %v: %s", err, out)
+				})
+				return
+			}
+			if out, err := exec.Command("partprobe", task.TargetDev).CombinedOutput(); err != nil {
+				updateTask(task.ID, func(t *FlashTask) {
+					t.Status, t.Error = "error", fmt.Sprintf("刷新目标分区表失败: %v: %s", err, out)
+				})
+				return
+			}
+			task.SystemPartitions = source
+			waitForPartitionDevices(task.TargetDev, task.SystemPartitions)
+			if err := adaptSystemBootPartitions(task, source); err != nil {
 				updateTask(task.ID, func(t *FlashTask) { t.Status, t.Error = "error", err.Error() })
 				return
 			}

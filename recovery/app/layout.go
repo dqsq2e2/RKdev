@@ -294,11 +294,34 @@ func (l runtimeLayout) checkMediumGeometry(idle bool) (uint64, error) {
 	}
 	if l.Profile == "spi" {
 		mtd := "/sys/class/mtd/mtd" + strings.TrimPrefix(name, "mtdblock")
+		typ := sysValue(mtd + "/type")
+		mtdName := sysValue(mtd + "/name")
+		mtdSize := sysInt(mtd + "/size")
 		erase := sysInt(mtd + "/erasesize")
-		if sysValue(mtd+"/type") != "nor" || sysValue(mtd+"/name") != l.MTDName ||
-			sectors != uint64(l.Capacity/512) || sysInt(mtd+"/size") != l.Capacity ||
-			erase < 512 || l.EraseSize%erase != 0 || sysValue(mtd+"/numeraseregions") != "0" {
-			return 0, fmt.Errorf("SPI NOR 名称、容量或擦除几何不匹配")
+		regions := sysValue(mtd + "/numeraseregions")
+		var mismatches []string
+		if typ != "nor" {
+			mismatches = append(mismatches, fmt.Sprintf("type=%q(期望 nor)", typ))
+		}
+		if mtdName != l.MTDName {
+			mismatches = append(mismatches, fmt.Sprintf("name=%q(期望 %q)", mtdName, l.MTDName))
+		}
+		if sectors != uint64(l.Capacity/512) {
+			mismatches = append(mismatches, fmt.Sprintf("sectors=%d(期望 %d)", sectors, l.Capacity/512))
+		}
+		if mtdSize != l.Capacity {
+			mismatches = append(mismatches, fmt.Sprintf("size=%d(期望 %d)", mtdSize, l.Capacity))
+		}
+		if erase < 512 {
+			mismatches = append(mismatches, fmt.Sprintf("erasesize=%d(无效)", erase))
+		} else if l.EraseSize%erase != 0 {
+			mismatches = append(mismatches, fmt.Sprintf("erasesize=%d(板包 erase_size=%d 需为其整数倍)", erase, l.EraseSize))
+		}
+		if regions != "0" {
+			mismatches = append(mismatches, fmt.Sprintf("numeraseregions=%q(期望 0)", regions))
+		}
+		if len(mismatches) > 0 {
+			return 0, fmt.Errorf("SPI NOR 名称、容量或擦除几何不匹配: %s", strings.Join(mismatches, ", "))
 		}
 	} else {
 		if sysValue(block+"/device/type") != "MMC" || sysInt(block+"/queue/logical_block_size") != 512 {

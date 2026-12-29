@@ -427,6 +427,7 @@ func (s *streamImage) commit(ctx context.Context) error {
 			return err
 		}
 		if len(s.sourceGPT) > 0 {
+			waitForPartitionDevices(s.task.TargetDev, s.task.SystemPartitions)
 			if err := adaptSystemBootPartitionsOn(s.task, s.sourceGPT, s.target); err != nil {
 				return err
 			}
@@ -445,7 +446,17 @@ func (s *streamImage) commit(ctx context.Context) error {
 		if err := s.target.guard(); err != nil {
 			return err
 		}
-		return rereadPinnedGPT(s.target.file)
+		if err := rereadPinnedGPT(s.target.file); err != nil {
+			return err
+		}
+		if len(s.sourceGPT) > 0 {
+			s.task.SystemPartitions = s.sourceGPT
+			waitForPartitionDevices(s.task.TargetDev, s.task.SystemPartitions)
+			if err := adaptSystemBootPartitionsOn(s.task, s.sourceGPT, s.target); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if len(s.sourceGPT) > 0 {
 		if out, err := exec.Command("sgdisk", "-e", path).CombinedOutput(); err != nil {
@@ -454,6 +465,13 @@ func (s *streamImage) commit(ctx context.Context) error {
 	}
 	if out, err := exec.Command("partprobe", path).CombinedOutput(); err != nil {
 		return fmt.Errorf("刷新目标分区表失败: %v: %s", err, out)
+	}
+	if len(s.sourceGPT) > 0 {
+		s.task.SystemPartitions = s.sourceGPT
+		waitForPartitionDevices(s.task.TargetDev, s.task.SystemPartitions)
+		if err := adaptSystemBootPartitionsOn(s.task, s.sourceGPT, nil); err != nil {
+			return err
+		}
 	}
 	return nil
 }
