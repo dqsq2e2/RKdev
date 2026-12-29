@@ -23,11 +23,14 @@ SCAN = (
     "if part list ${devtype} ${devnum} rkdev_parts; then "
     "for p in ${rkdev_parts}; do setenv rkdev_label; part name ${devtype} ${devnum} 0x${p} rkdev_label; "
     'if test "${rkdev_label}" != "${rkdev_rec_label}"; then '
+    "setenv distro_bootpart ${p}; "
     "for dir in / /boot/; do "
+    "setenv prefix ${dir}; "
     "if test -e ${devtype} ${devnum}:0x${p} ${dir}extlinux/extlinux.conf; then "
     "sysboot ${devtype} ${devnum}:0x${p} any ${scriptaddr} ${dir}extlinux/extlinux.conf; fi; "
     "if load ${devtype} ${devnum}:0x${p} ${scriptaddr} ${dir}boot.scr; then source ${scriptaddr}; fi; "
     "done; "
+    "setenv prefix /; "
     "if test -e ${devtype} ${devnum}:0x${p} /extlinux.conf; then "
     "sysboot ${devtype} ${devnum}:0x${p} any ${scriptaddr} /extlinux.conf; fi; fi; done; fi"
 )

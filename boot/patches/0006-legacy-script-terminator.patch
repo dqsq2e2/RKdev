@@ -1,0 +1,20 @@
+diff --git a/boot/image-board.c b/boot/image-board.c
+--- a/boot/image-board.c
++++ b/boot/image-board.c
+@@ -1034,8 +1034,15 @@
+ 			 * scripts are just multi-image files with one
+ 			 * component, so seek past the zero-terminated sequence
+ 			 * of image lengths to get to the actual image data
++			 * Older Rockchip 2017 mkimage wrote 0xffffffff as the
++			 * terminator; accept it as well as the zero terminator.
+ 			 */
+-			while (*data++);
++			for (;;) {
++				u32 value = uimage_to_cpu(*data++);
++
++				if (!value || value == 0xffffffff)
++					break;
++			}
+ 		}
+ 		break;
+ 	case IMAGE_FORMAT_FIT:

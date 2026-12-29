@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from rkdev import apply_source_patch, source_key, stage_source
+from uboot import SCAN
 
 
 class SourcePatches(unittest.TestCase):
@@ -63,3 +64,13 @@ class SharedLinuxLogo(unittest.TestCase):
                 before = source_key(board, board, cfg, data, "linux", lock)
                 logo.write_bytes(b"updated shared logo")
                 self.assertNotEqual(source_key(board, board, cfg, data, "linux", lock), before)
+
+
+class UbootScanScript(unittest.TestCase):
+    def test_scan_sets_distro_bootpart_and_prefix_before_boot_scr(self):
+        bootpart_pos = SCAN.index("setenv distro_bootpart ${p};")
+        prefix_pos = SCAN.index("setenv prefix ${dir};")
+        boot_scr_pos = SCAN.index("boot.scr")
+        self.assertLess(bootpart_pos, prefix_pos)
+        self.assertLess(prefix_pos, boot_scr_pos)
+        self.assertIn("setenv prefix /;", SCAN)
